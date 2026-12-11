@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import sys
+import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import NamedTuple
+from unittest.mock import patch
 
-PROJECT_DIRECTORY = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_DIRECTORY))
+SOURCE_DIRECTORY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SOURCE_DIRECTORY))
 
-from cbuff import scan_source  # noqa: E402
+from cbuffs import main, scan_source
 
 
 class BenchmarkCase(NamedTuple):
@@ -35,6 +40,9 @@ CASES = (
     BenchmarkCase("bounded input", "fgets(buffer, sizeof buffer, stdin);", False),
     BenchmarkCase("ordinary function", "copy_text(destination, source);", False),
 )
+
+
+SCALE_SOURCE_FILE_COUNT = 500
 
 
 def benchmark_results() -> dict[str, int | float]:
@@ -85,6 +93,102 @@ class CbuffBenchmarkTests(unittest.TestCase):
         self.assertEqual(results["false_positives"], 0)
         self.assertEqual(results["true_negatives"], 5)
         self.assertEqual(results["false_negatives"], 0)
+
+    def run_cli(self, paths: list[Path]) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = main([str(path) for path in paths])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_scans_a_single_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source_file = Path(temporary_directory) / "single.c"
+            source_file.write_text("void f(void) { strcpy(dst, src); }\n", encoding="utf-8")
+
+            status, stdout, stderr = self.run_cli([source_file])
+
+        self.assertEqual(status, 1)
+        self.assertIn(f"{source_file}:1: strcpy()", stdout)
+        self.assertEqual(stderr, "")
+
+    def test_recurses_through_mixed_directory_and_ignores_non_c_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            nested_directory = root / "nested"
+            nested_directory.mkdir()
+            c_file = root / "unsafe.c"
+            header_file = nested_directory / "safe.h"
+            text_file = root / "notes.txt"
+            c_file.write_text("strcpy(dst, src);\n", encoding="utf-8")
+            header_file.write_text("fgets(buf, sizeof buf, stdin);\n", encoding="utf-8")
+            text_file.write_text("strcpy(dst, src);\n", encoding="utf-8")
+
+            status, stdout, stderr = self.run_cli([root])
+
+        self.assertEqual(status, 1)
+        self.assertIn(str(c_file), stdout)
+        self.assertNotIn(str(header_file), stdout)
+        self.assertNotIn(str(text_file), stdout)
+        self.assertEqual(stderr, "")
+
+    def test_missing_path_is_reported_as_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            missing_path = Path(temporary_directory) / "missing.c"
+            status, stdout, stderr = self.run_cli([missing_path])
+
+        self.assertEqual(status, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("error: path does not exist", stderr)
+
+    def test_unreadable_file_is_reported_as_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source_file = Path(temporary_directory) / "unreadable.c"
+            source_file.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            with patch.object(Path, "read_text", side_effect=PermissionError("permission denied")):
+                status, stdout, stderr = self.run_cli([source_file])
+
+        self.assertEqual(status, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("error: cannot read", stderr)
+
+    def test_empty_directory_without_c_sources_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "notes.txt").write_text("no C source here\n", encoding="utf-8")
+            status, stdout, stderr = self.run_cli([root])
+
+        self.assertEqual(status, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("no .c or .h files found", stderr)
+
+    def test_generated_500_file_directory_scan_reports_elapsed_time(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            for index in range(SCALE_SOURCE_FILE_COUNT):
+                extension = ".c" if index % 2 == 0 else ".h"
+                subdirectory = root / f"module-{index % 10}"
+                subdirectory.mkdir(exist_ok=True)
+                source_file = subdirectory / f"source-{index}{extension}"
+                source_file.write_text(
+                    f"void function_{index}(void) {{ strcpy(dst, src); }}\n",
+                    encoding="utf-8",
+                )
+            (root / "ignored.txt").write_text("strcpy(dst, src);\n", encoding="utf-8")
+
+            start = time.perf_counter()
+            status, stdout, stderr = self.run_cli([root])
+            elapsed_seconds = time.perf_counter() - start
+
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.count("strcpy()"), SCALE_SOURCE_FILE_COUNT)
+        self.assertIn(f"Found {SCALE_SOURCE_FILE_COUNT} potential issue(s)", stdout)
+        self.assertNotIn("ignored.txt", stdout)
+        self.assertEqual(stderr, "")
+        print(
+            f"\nGenerated directory benchmark: {SCALE_SOURCE_FILE_COUNT} C/header "
+            f"files scanned in {elapsed_seconds:.3f} seconds"
+        )
 
 
 def print_results() -> None:

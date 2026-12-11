@@ -1,9 +1,4 @@
-"""Find common unsafe C string and buffer function calls.
-
-Run ``python buffersc.py path/to/file.c`` or pass a directory to scan its
-``.c`` and ``.h`` files recursively. Findings indicate review-worthy patterns,
-not proof that an overflow is reachable.
-"""
+"""Find common unsafe C string and buffer function calls."""
 
 from __future__ import annotations
 
